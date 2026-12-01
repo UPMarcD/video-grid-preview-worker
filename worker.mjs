@@ -1,0 +1,446 @@
+import { list, put } from '@vercel/blob';
+import { spawn } from 'node:child_process';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+const CLIP_SECONDS = 8;
+const MAX_WIDTH = 640;
+const MAX_URL_LENGTH = 2000;
+const MAX_FILE_BYTES = 150 * 1024 * 1024;
+const COMMAND_TIMEOUT = 150_000;
+const METADATA_TIMEOUT = 45_000;
+const JOB_PREFIX = 'preview-jobs/';
+const PREVIEW_PREFIX = 'previews/generated/';
+const MANIFEST_KEY = 'preview-manifest.json';
+const MANIFEST_VERSION = 1;
+
+const ALLOWED_HOSTS = new Set([
+  'youtube.com', 'youtu.be', 'tiktok.com', 'instagram.com', 'x.com', 'twitter.com',
+  'facebook.com', 'fb.com', 'vimeo.com', 'dailymotion.com', 'reddit.com', 'redd.it',
+  'archive.org', 'commons.wikimedia.org', 'upload.wikimedia.org', 'streamable.com',
+  'linkedin.com', 'drive.google.com', 'docs.google.com', 'drive.usercontent.google.com',
+]);
+
+async function main() {
+  const eventPath = process.env.GITHUB_EVENT_PATH;
+  if (!eventPath) throw new Error('Missing GITHUB_EVENT_PATH');
+  const event = JSON.parse(await readFile(eventPath, 'utf8'));
+  const payload = event.client_payload ?? {};
+  const id = typeof payload.jobId === 'string' ? payload.jobId : '';
+  const rawUrl = typeof payload.url === 'string' ? payload.url : '';
+
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(id)) throw new Error('Invalid job id');
+  validateUrl(rawUrl);
+
+  const job = {
+    id,
+    url: normalizeVideoUrl(rawUrl),
+    status: 'running',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  await writeJob(job);
+
+  let tempDir;
+  try {
+    tempDir = await mkdtemp(path.join(os.tmpdir(), 'video-grid-worker-'));
+    let result;
+    try {
+      result = await generate(rawUrl, id, tempDir);
+    } catch (error) {
+      if (!isTransient(error)) throw error;
+      result = await generate(rawUrl, id, tempDir);
+    }
+    await addManifestEntry(result);
+
+    const done = {
+      ...job,
+      status: 'done',
+      result,
+      finishedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    await writeJob(done);
+    console.log(`job ${id} done: ${result.previewUrl}`);
+  } catch (error) {
+    const failed = {
+      ...job,
+      status: 'failed',
+      error: describeError(error),
+      errorCode: errorCode(error),
+      finishedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    await writeJob(failed);
+    console.error(`job ${id} failed: ${failed.error}`);
+    throw error;
+  } finally {
+    if (tempDir) await rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+function validateUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.length > MAX_URL_LENGTH) throw new Error('Invalid URL');
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid URL');
+  }
+  if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Invalid URL protocol');
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (isPrivateHost(host)) throw new Error('Private or local URLs are blocked');
+  if (ALLOWED_HOSTS.has(host.replace(/^(www\.|m\.)/, ''))) return;
+  if (isDirectMedia(url)) return;
+  throw new Error('Source host is not allowed');
+}
+
+function isPrivateHost(host) {
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+    const parts = host.split('.').map(Number);
+    if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+  }
+  return false;
+}
+
+function isDirectMedia(url) {
+  return /\.(mp4|webm|m4v|ogv|ogg|mov)(\?|$)/i.test(url.pathname + url.search);
+}
+
+function normalizeVideoUrl(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    let host = url.hostname.toLowerCase().replace(/^(www\.|m\.)/, '');
+    if (host === 'twitter.com') host = 'x.com';
+    url.hostname = host;
+    const candidate = url.toString();
+    const youtubeId = candidate.match(/(?:youtube\.com\/(?:watch\?(?:[^#]*&)?v=|embed\/|shorts\/|live\/)|youtu\.be\/)([\w-]{11})/i)?.[1];
+    if (youtubeId) return `https://youtube.com/watch?v=${youtubeId}`;
+    const vimeoId = candidate.match(/vimeo\.com\/(?:video\/)?(\d+)/i)?.[1];
+    if (vimeoId) return `https://vimeo.com/${vimeoId}`;
+    for (const key of Array.from(url.searchParams.keys())) {
+      const lower = key.toLowerCase();
+      if (lower.startsWith('utm_') || ['fbclid', 'gclid', 'mc_cid', 'mc_eid', 'si', 'ref', 'source'].includes(lower)) {
+        url.searchParams.delete(key);
+      }
+    }
+    url.hash = '';
+    const normalized = url.toString();
+    return normalized.endsWith('/') && url.pathname !== '/' ? normalized.slice(0, -1) : normalized;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function runCommand(command, args, timeout = COMMAND_TIMEOUT, cwd) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { windowsHide: true, cwd });
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGKILL');
+      reject(new Error(`${command} timed out`));
+    }, timeout);
+
+    child.stdout?.on('data', chunk => stdoutChunks.push(Buffer.from(chunk)));
+    child.stderr?.on('data', chunk => stderrChunks.push(Buffer.from(chunk)));
+    child.on('error', error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on('close', code => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (code === 0) resolve({ stdout, stderr });
+      else reject(new Error(lastLines(stderr) || `${command} exited with code ${code}`));
+    });
+  });
+}
+
+function lastLines(value) {
+  return value.trim().split(/\r?\n/).filter(Boolean).slice(-5).join(' | ');
+}
+
+function parseJsonOutput(stdout) {
+  const line = stdout.trim().split(/\r?\n/).reverse().find(candidate => candidate.trim().startsWith('{'));
+  if (!line) return null;
+  try {
+    return JSON.parse(line);
+  } catch {
+    return null;
+  }
+}
+
+function positiveNumber(value) {
+  const number = typeof value === 'string' && value.trim() ? Number(value) : value;
+  return typeof number === 'number' && Number.isFinite(number) && number > 0 ? number : undefined;
+}
+
+function stringValue(value) {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+async function fetchMetadata(url) {
+  const result = await runCommand('yt-dlp', [
+    '--dump-single-json',
+    '--skip-download',
+    '--no-warnings',
+    '--socket-timeout', '20',
+    url,
+  ], METADATA_TIMEOUT);
+  const data = parseJsonOutput(result.stdout);
+  if (!data) return {};
+  const width = positiveNumber(data.width);
+  const height = positiveNumber(data.height);
+  const thumbnails = Array.isArray(data.thumbnails)
+    ? data.thumbnails.map(item => ({
+        url: stringValue(item?.url),
+        width: positiveNumber(item?.width),
+        height: positiveNumber(item?.height),
+      })).filter(item => item.url)
+    : [];
+  thumbnails.sort((a, b) => (b.width ?? 0) * (b.height ?? 0) - (a.width ?? 0) * (a.height ?? 0));
+  const preferred = stringValue(data.thumbnail);
+  const thumbnailUrls = [...new Set([preferred, ...thumbnails.map(item => item.url)].filter(Boolean))];
+  const categories = Array.isArray(data.categories) ? data.categories.filter(item => typeof item === 'string') : [];
+  return {
+    title: stringValue(data.title),
+    description: stringValue(data.description),
+    category: categories[0] || stringValue(data.category),
+    uploader: stringValue(data.channel) || stringValue(data.uploader),
+    duration: positiveNumber(data.duration),
+    aspectRatio: width && height ? width / height : undefined,
+    thumbnailUrls,
+  };
+}
+
+async function cleanSources(tempDir) {
+  const files = await readdir(tempDir);
+  await Promise.all(files
+    .filter(file => /^source\./i.test(file))
+    .map(file => rm(path.join(tempDir, file), { force: true })));
+}
+
+async function findSource(tempDir) {
+  const files = await readdir(tempDir);
+  const file = files.find(name => /^source\.(mp4|webm|mkv|mov|m4v|ogv|ogg)$/i.test(name) && !name.endsWith('.part'));
+  return file ? path.join(tempDir, file) : undefined;
+}
+
+async function downloadDirect(url, tempDir) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(COMMAND_TIMEOUT) });
+  if (!response.ok) throw new Error(`Direct file returned HTTP ${response.status}`);
+  const length = Number(response.headers.get('content-length') ?? 0);
+  if (length > MAX_FILE_BYTES) throw new Error('Direct file is too large');
+  const buffer = Buffer.from(await response.arrayBuffer());
+  if (buffer.length > MAX_FILE_BYTES) throw new Error('Direct file is too large');
+  const contentType = response.headers.get('content-type') ?? '';
+  const ext = /webm/i.test(contentType) ? 'webm'
+    : /quicktime/i.test(contentType) ? 'mov'
+      : /ogg/i.test(contentType) ? 'ogv'
+        : 'mp4';
+  const target = path.join(tempDir, `source.${ext}`);
+  await writeFile(target, buffer);
+  return target;
+}
+
+async function downloadWithYtDlp(url, tempDir) {
+  const common = [
+    '--no-playlist',
+    '--no-warnings',
+    '--socket-timeout', '20',
+    '--retries', '2',
+    '--max-filesize', '150M',
+    '-f', 'bestvideo[height<=720]+bestaudio/best[height<=720]/best',
+    '--merge-output-format', 'mp4',
+    '-o', path.join(tempDir, 'source.%(ext)s'),
+  ];
+  const attempts = [
+    [...common.slice(0, -2), '--download-sections', `*0-${CLIP_SECONDS}`, '--force-keyframes-at-cuts', ...common.slice(-2), url],
+    [...common, url],
+  ];
+
+  for (const args of attempts) {
+    try {
+      await cleanSources(tempDir);
+      await runCommand('yt-dlp', args, COMMAND_TIMEOUT, tempDir);
+      const source = await findSource(tempDir);
+      if (source) return source;
+    } catch (error) {
+      if (attempts.indexOf(args) === attempts.length - 1) throw error;
+    }
+  }
+  throw new Error('Could not download the video');
+}
+
+async function createClip(source, clipPath, posterPath) {
+  await runCommand('ffmpeg', [
+    '-y', '-i', source,
+    '-t', String(CLIP_SECONDS),
+    '-an',
+    '-vf', `scale='min(${MAX_WIDTH},iw)':-2`,
+    '-pix_fmt', 'yuv420p',
+    '-movflags', '+faststart',
+    clipPath,
+  ]);
+  await runCommand('ffmpeg', [
+    '-y', '-ss', '0.5', '-i', clipPath,
+    '-frames:v', '1', '-q:v', '3', posterPath,
+  ]);
+}
+
+async function createPosterFromThumbnails(urls, tempDir, posterPath) {
+  for (const url of urls) {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(METADATA_TIMEOUT) });
+      if (!response.ok) continue;
+      const buffer = Buffer.from(await response.arrayBuffer());
+      if (!buffer.length) continue;
+      const contentType = response.headers.get('content-type') ?? '';
+      const ext = /png/i.test(contentType) ? '.png'
+        : /webp/i.test(contentType) ? '.webp'
+          : /jpe?g/i.test(contentType) ? '.jpg'
+            : path.extname(new URL(url).pathname) || '.jpg';
+      const thumbnailPath = path.join(tempDir, `thumbnail${ext}`);
+      await writeFile(thumbnailPath, buffer);
+      await runCommand('ffmpeg', [
+        '-y', '-i', thumbnailPath,
+        '-frames:v', '1',
+        '-vf', `scale='min(${MAX_WIDTH},iw)':-2`,
+        '-q:v', '3', posterPath,
+      ]);
+      return true;
+    } catch {
+      // Try the next source-designated thumbnail.
+    }
+  }
+  return false;
+}
+
+async function generate(rawUrl, id, tempDir) {
+  validateUrl(rawUrl);
+  let metadata = {};
+  try {
+    metadata = await fetchMetadata(rawUrl);
+  } catch {
+    // Some sources allow media download without usable metadata.
+  }
+
+  const source = isDirectMedia(new URL(rawUrl))
+    ? await downloadDirect(rawUrl, tempDir)
+    : await downloadWithYtDlp(rawUrl, tempDir);
+  const clipPath = path.join(tempDir, 'clip.mp4');
+  const posterPath = path.join(tempDir, 'poster.jpg');
+  await createClip(source, clipPath, posterPath);
+
+  const posterSource = metadata.thumbnailUrls?.length
+    && await createPosterFromThumbnails(metadata.thumbnailUrls, tempDir, posterPath)
+    ? 'thumbnail'
+    : 'frame';
+
+  const previewUrl = await uploadFile(clipPath, `${PREVIEW_PREFIX}${id}.mp4`, 'video/mp4');
+  const posterUrl = await uploadFile(posterPath, `${PREVIEW_PREFIX}${id}.jpg`, 'image/jpeg');
+
+  return {
+    id,
+    sourceUrl: normalizeVideoUrl(rawUrl),
+    title: metadata.title,
+    description: metadata.description,
+    category: metadata.category,
+    uploader: metadata.uploader,
+    duration: metadata.duration,
+    aspectRatio: metadata.aspectRatio,
+    previewUrl,
+    posterUrl,
+    posterSource,
+    source: isDirectMedia(new URL(rawUrl)) ? 'direct-file' : 'yt-dlp',
+    createdAt: new Date().toISOString(),
+  };
+}
+
+async function uploadFile(filePath, blobPath, contentType) {
+  const file = await readFile(filePath);
+  const { url } = await put(blobPath, file, {
+    access: 'public',
+    addRandomSuffix: false,
+    contentType,
+  });
+  return url;
+}
+
+async function writeJob(job) {
+  await put(`${JOB_PREFIX}${job.id}.json`, JSON.stringify(job), {
+    access: 'public',
+    addRandomSuffix: false,
+    contentType: 'application/json',
+  });
+}
+
+async function readManifest() {
+  try {
+    const { blobs } = await list({ prefix: MANIFEST_KEY, limit: 10 });
+    const match = blobs.find(blob => blob.pathname === MANIFEST_KEY);
+    if (!match) return { version: MANIFEST_VERSION, entries: {} };
+    const response = await fetch(match.url, { cache: 'no-store' });
+    const data = await response.json();
+    if (data?.version === MANIFEST_VERSION && data.entries && typeof data.entries === 'object') return data;
+  } catch {
+    // Start from an empty manifest.
+  }
+  return { version: MANIFEST_VERSION, entries: {} };
+}
+
+async function addManifestEntry(result) {
+  const manifest = await readManifest();
+  manifest.entries[result.sourceUrl] = result;
+  await put(MANIFEST_KEY, JSON.stringify(manifest, null, 2), {
+    access: 'public',
+    addRandomSuffix: false,
+    contentType: 'application/json',
+  });
+}
+
+function isTransient(error) {
+  const message = String(error?.message ?? error).toLowerCase();
+  return /timeout|timed out|network|socket|connection|fetch failed|econn|429|503|502|temporar|rate.?limit/.test(message);
+}
+
+function errorCode(error) {
+  const message = String(error?.message ?? error).toLowerCase();
+  if (/private|local|host.*not.*allowed|invalid url/.test(message)) return 'INVALID_SOURCE';
+  if (/too large|max.?filesize/.test(message)) return 'TOO_LARGE';
+  if (/429|403|forbidden|blocked|bot|login|sign in|private|cookies/.test(message)) return 'SOURCE_BLOCKED';
+  if (/404|not found|deleted/.test(message)) return 'SOURCE_MISSING';
+  if (/timeout|timed out|network|socket|connection|fetch failed/.test(message)) return 'TRANSIENT';
+  return 'GENERATION_FAILED';
+}
+
+function describeError(error) {
+  const code = errorCode(error);
+  const messages = {
+    INVALID_SOURCE: 'The source URL is not allowed for generation.',
+    TOO_LARGE: 'The source file is too large for a local preview.',
+    SOURCE_BLOCKED: 'The source blocked automated access or needs account access.',
+    SOURCE_MISSING: 'The source link is unavailable.',
+    TRANSIENT: 'Preview generation could not reach the source. Try again.',
+    GENERATION_FAILED: lastLines(String(error?.message ?? error)) || 'Preview generation failed.',
+  };
+  const message = messages[code];
+  return message.length > 180 ? `${message.slice(0, 179)}…` : message;
+}
+
+await main();

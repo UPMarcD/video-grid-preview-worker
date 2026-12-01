@@ -1,0 +1,11 @@
+{
+  "name": "video-grid-preview-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "generate": "node worker.mjs"
+  },
+  "dependencies": {
+    "@vercel/blob": "^0.25.0"
+  }
+}
