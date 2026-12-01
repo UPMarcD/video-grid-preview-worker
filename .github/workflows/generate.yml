@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   generate:
-    runs-on: ubuntu-latest-4-core
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Check out worker
