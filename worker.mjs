@@ -355,8 +355,8 @@ async function probeMedia(source) {
   try {
     const { stdout } = await runCommand('ffprobe', [
       '-v', 'error',
-      '-show-streams',
-      '-show-format',
+      '-show_streams',
+      '-show_format',
       '-of', 'json',
       source,
     ], COMMAND_TIMEOUT);
