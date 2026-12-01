@@ -7,32 +7,43 @@ on:
 permissions:
   contents: read
 
+# Per-job concurrency (allows parallel jobs, cancels duplicates for same ID)
 concurrency:
-  group: video-grid-preview-generation
-  cancel-in-progress: false
+  group: video-grid-preview-${{ github.event.client_payload.id }}
+  cancel-in-progress: true
 
 jobs:
   generate:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    runs-on: ubuntu-latest-4-core
+    timeout-minutes: 10
     steps:
       - name: Check out worker
         uses: actions/checkout@v4
+
+      - name: Cache media tools (ffmpeg, yt-dlp)
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/bin/ffmpeg
+            ~/.local/bin/yt-dlp
+          key: media-tools-${{ runner.os }}-${{ hashFiles('package.json') }}
 
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: 'npm'
 
       - name: Install Node dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Set up Deno
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
 
-      - name: Install media tools
+      - name: Install media tools (if not cached)
+        if: steps.cache-media-tools.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
@@ -41,4 +52,6 @@ jobs:
       - name: Generate preview
         env:
           BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          JOB_ID: ${{ github.event.client_payload.id }}
+          JOB_URL: ${{ github.event.client_payload.url }}
         run: npm run generate
