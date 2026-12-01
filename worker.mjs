@@ -16,6 +16,8 @@ const JOB_PREFIX = 'preview-jobs/';
 const PREVIEW_PREFIX = 'previews/generated/';
 const MANIFEST_KEY = 'preview-manifest.json';
 const MANIFEST_VERSION = 1;
+const INVIDIOUS_LIST_URL = 'https://api.invidious.io/instances.json?sort_by=health';
+const INVIDIOUS_INSTANCES = ['https://yt.chocolatemoo53.com'];
 
 const ALLOWED_HOSTS = new Set([
   'youtube.com', 'youtu.be', 'tiktok.com', 'instagram.com', 'x.com', 'twitter.com',
@@ -73,6 +75,7 @@ async function main() {
       previewKey: `${PREVIEW_PREFIX}${id}.mp4`,
       posterKey: `${PREVIEW_PREFIX}${id}.jpg`,
       manifestKey: MANIFEST_KEY,
+      source: result.source,
       sourceDuration: result.duration ?? null,
     });
   } catch (error) {
@@ -177,6 +180,145 @@ function normalizeVideoUrl(rawUrl) {
   } catch {
     return rawUrl;
   }
+}
+
+function extractYoutubeId(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    const host = url.hostname.toLowerCase().replace(/^(www\.|m\.)/, '');
+    let id;
+    if (host === 'youtu.be') {
+      id = url.pathname.split('/').filter(Boolean)[0];
+    } else if (host === 'youtube.com') {
+      id = url.searchParams.get('v')
+        || url.pathname.match(/^\/(?:embed|shorts|live)\/([\w-]{11})/i)?.[1];
+    }
+    return id && /^[\w-]{11}$/.test(id) ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchJson(url, timeout = METADATA_TIMEOUT) {
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(timeout),
+    cache: 'no-store',
+    headers: { Accept: 'application/json' },
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return await response.json();
+}
+
+function isAllowedInvidiousBase(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !isPrivateHost(url.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+async function invidiousBases() {
+  const bases = new Set(INVIDIOUS_INSTANCES);
+  try {
+    const instances = await fetchJson(INVIDIOUS_LIST_URL, 15_000);
+    if (Array.isArray(instances)) {
+      for (const entry of instances) {
+        const [name, info] = Array.isArray(entry) ? entry : [];
+        if (!info?.api || info.type !== 'https' || info.monitor?.down) continue;
+        const uri = stringValue(info.uri) || `https://${name}`;
+        if (isAllowedInvidiousBase(uri)) bases.add(uri.replace(/\/$/, ''));
+      }
+    }
+  } catch {
+    // Keep the known API-capable instance as the fallback.
+  }
+  return [...bases].slice(0, 8);
+}
+
+async function fetchYouTubeMetadata(videoId) {
+  const errors = [];
+  for (const base of await invidiousBases()) {
+    try {
+      const data = await fetchJson(`${base}/api/v1/videos/${encodeURIComponent(videoId)}`);
+      if (data && !/error/i.test(String(data.type ?? '')) && stringValue(data.title)) return { data, base };
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  throw new Error(`YouTube metadata service unavailable (${errors.at(-1) || 'no healthy instance'})`);
+}
+
+function youtubeThumbnailUrls(videoId, data) {
+  const sourceThumbnails = ['maxresdefault', 'sddefault', 'hqdefault', 'mqdefault', '0']
+    .map(name => `https://i.ytimg.com/vi/${videoId}/${name}.jpg`);
+  const provided = Array.isArray(data.videoThumbnails)
+    ? data.videoThumbnails.map(item => stringValue(item?.url)).filter(Boolean)
+    : [];
+  return [...new Set([...sourceThumbnails, ...provided])];
+}
+
+function pickYouTubeFormat(data, base) {
+  const baseHost = new URL(base).hostname.toLowerCase();
+  const formats = [
+    ...(Array.isArray(data.formatStreams) ? data.formatStreams : []),
+    ...(Array.isArray(data.adaptiveFormats) ? data.adaptiveFormats : []),
+  ];
+  const candidates = formats.map(format => {
+    const url = stringValue(format?.url);
+    if (!url) return null;
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return null;
+    }
+    const host = parsed.hostname.toLowerCase();
+    const isGoogle = host === 'googlevideo.com' || host.endsWith('.googlevideo.com');
+    const isInstance = host === baseHost;
+    if (!isGoogle && !isInstance) return null;
+    const clen = positiveNumber(format.clen ?? format.contentLength ?? format.size);
+    if (clen && clen > MAX_FILE_BYTES) return null;
+    const labelHeight = Number(stringValue(format.qualityLabel)?.match(/(\d+)p/)?.[1]) || undefined;
+    const height = positiveNumber(format.height) ?? labelHeight;
+    return {
+      url,
+      isGoogle,
+      clen,
+      width: positiveNumber(format.width),
+      height,
+      type: stringValue(format.type) ?? '',
+    };
+  }).filter(Boolean);
+
+  if (!candidates.length) throw new Error('No usable YouTube stream returned');
+  const mp4 = candidates.filter(candidate => /video\/mp4/i.test(candidate.type));
+  return (mp4.length ? mp4 : candidates).sort((a, b) => {
+    if (a.isGoogle !== b.isGoogle) return Number(b.isGoogle) - Number(a.isGoogle);
+    const aPreferred = a.height > 0 && a.height <= 360 ? 1 : 0;
+    const bPreferred = b.height > 0 && b.height <= 360 ? 1 : 0;
+    if (aPreferred !== bPreferred) return bPreferred - aPreferred;
+    if (aPreferred && a.height !== b.height) return b.height - a.height;
+    return (a.clen ?? Infinity) - (b.clen ?? Infinity);
+  })[0];
+}
+
+async function downloadYouTube(videoId, tempDir) {
+  const { data, base } = await fetchYouTubeMetadata(videoId);
+  const format = pickYouTubeFormat(data, base);
+  const source = await downloadDirect(format.url, tempDir);
+  return {
+    source,
+    metadata: {
+      title: stringValue(data.title),
+      description: stringValue(data.description),
+      uploader: stringValue(data.author),
+      duration: positiveNumber(data.lengthSeconds),
+      aspectRatio: format.width && format.height ? format.width / format.height : undefined,
+      thumbnailUrls: youtubeThumbnailUrls(videoId, data),
+    },
+    sourceLabel: format.isGoogle ? 'youtube-direct' : 'youtube-invidious',
+  };
 }
 
 function runCommand(command, args, timeout = COMMAND_TIMEOUT, cwd) {
@@ -404,15 +546,28 @@ async function createPosterFromThumbnails(urls, tempDir, posterPath) {
 async function generate(rawUrl, id, tempDir) {
   validateUrl(rawUrl);
   let metadata = {};
-  try {
-    metadata = await fetchMetadata(rawUrl);
-  } catch {
-    // Some sources allow media download without usable metadata.
+  let source;
+  let sourceLabel;
+  const youtubeId = extractYoutubeId(rawUrl);
+
+  if (youtubeId) {
+    const youtube = await downloadYouTube(youtubeId, tempDir);
+    source = youtube.source;
+    metadata = youtube.metadata;
+    sourceLabel = youtube.sourceLabel;
+  } else {
+    try {
+      metadata = await fetchMetadata(rawUrl);
+    } catch {
+      // Some sources allow media download without usable metadata.
+    }
+    const direct = isDirectMedia(new URL(rawUrl));
+    source = direct
+      ? await downloadDirect(rawUrl, tempDir)
+      : await downloadWithYtDlp(rawUrl, tempDir);
+    sourceLabel = direct ? 'direct-file' : 'yt-dlp';
   }
 
-  const source = isDirectMedia(new URL(rawUrl))
-    ? await downloadDirect(rawUrl, tempDir)
-    : await downloadWithYtDlp(rawUrl, tempDir);
   const probed = await probeMedia(source);
   metadata.duration = metadata.duration ?? probed.duration;
   metadata.aspectRatio = metadata.aspectRatio ?? probed.aspectRatio;
@@ -440,7 +595,7 @@ async function generate(rawUrl, id, tempDir) {
     previewUrl,
     posterUrl,
     posterSource,
-    source: isDirectMedia(new URL(rawUrl)) ? 'direct-file' : 'yt-dlp',
+    source: sourceLabel,
     createdAt: new Date().toISOString(),
   };
 }
@@ -504,7 +659,7 @@ function errorCode(error) {
   const message = String(error?.message ?? error).toLowerCase();
   if (/private|local|host.*not.*allowed|invalid url/.test(message)) return 'INVALID_SOURCE';
   if (/too large|max.?filesize/.test(message)) return 'TOO_LARGE';
-  if (/429|403|forbidden|blocked|bot|login|sign in|private|cookies/.test(message)) return 'SOURCE_BLOCKED';
+  if (/429|403|forbidden|blocked|bot|login|sign in|private|cookies|metadata service unavailable|no usable youtube stream/.test(message)) return 'SOURCE_BLOCKED';
   if (/404|not found|deleted/.test(message)) return 'SOURCE_MISSING';
   if (/timeout|timed out|network|socket|connection|fetch failed/.test(message)) return 'TRANSIENT';
   return 'GENERATION_FAILED';
