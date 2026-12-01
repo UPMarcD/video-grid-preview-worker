@@ -236,11 +236,12 @@ async function invidiousBases() {
   return [...bases].slice(0, 8);
 }
 
-async function fetchYouTubeMetadata(videoId) {
+async function fetchYouTubeMetadata(videoId, local = false) {
   const errors = [];
   for (const base of await invidiousBases()) {
     try {
-      const data = await fetchJson(`${base}/api/v1/videos/${encodeURIComponent(videoId)}`);
+      const query = local ? '?local=true' : '';
+      const data = await fetchJson(`${base}/api/v1/videos/${encodeURIComponent(videoId)}${query}`);
       if (data && !/error/i.test(String(data.type ?? '')) && stringValue(data.title)) return { data, base };
     } catch (error) {
       errors.push(error instanceof Error ? error.message : String(error));
@@ -304,9 +305,29 @@ function pickYouTubeFormat(data, base) {
 }
 
 async function downloadYouTube(videoId, tempDir) {
-  const { data, base } = await fetchYouTubeMetadata(videoId);
-  const format = pickYouTubeFormat(data, base);
-  const source = await downloadDirect(format.url, tempDir);
+  let { data, base } = await fetchYouTubeMetadata(videoId);
+  let format = pickYouTubeFormat(data, base);
+  let source;
+  let sourceLabel;
+
+  try {
+    source = await downloadDirect(format.url, tempDir);
+    sourceLabel = format.isGoogle ? 'youtube-direct' : 'youtube-invidious';
+  } catch (error) {
+    if (!format.isGoogle) throw error;
+    const local = await fetchYouTubeMetadata(videoId, true);
+    const localFormat = pickYouTubeFormat(local.data, local.base);
+    if (!localFormat.isInstance) throw error;
+    const relayOrigin = new URL(localFormat.url).origin;
+    source = await downloadDirect(localFormat.url, tempDir, {
+      'User-Agent': 'Mozilla/5.0',
+      Referer: `${relayOrigin}/`,
+    });
+    data = local.data;
+    format = localFormat;
+    sourceLabel = 'youtube-invidious';
+  }
+
   return {
     source,
     metadata: {
@@ -317,7 +338,7 @@ async function downloadYouTube(videoId, tempDir) {
       aspectRatio: format.width && format.height ? format.width / format.height : undefined,
       thumbnailUrls: youtubeThumbnailUrls(videoId, data),
     },
-    sourceLabel: format.isGoogle ? 'youtube-direct' : 'youtube-invidious',
+    sourceLabel,
   };
 }
 
@@ -426,8 +447,11 @@ async function findSource(tempDir) {
   return file ? path.join(tempDir, file) : undefined;
 }
 
-async function downloadDirect(url, tempDir) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(COMMAND_TIMEOUT) });
+async function downloadDirect(url, tempDir, headers) {
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(COMMAND_TIMEOUT),
+    ...(headers ? { headers } : {}),
+  });
   if (!response.ok) throw new Error(`Direct file returned HTTP ${response.status}`);
   const length = Number(response.headers.get('content-length') ?? 0);
   if (length > MAX_FILE_BYTES) throw new Error('Direct file is too large');
