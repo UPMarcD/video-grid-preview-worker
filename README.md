@@ -49,6 +49,25 @@ generation would otherwise look like a hang to the API caller.
 idle and take tens of seconds to wake, so the first job after a sleep is slower;
 `/health` carries `uptimeMs` so a cold start is measurable from the API side.
 
+## Deploy on Modal
+
+`modal_app.py` runs the same `Dockerfile` and `server.mjs` on Modal: no Docker daemon
+locally (Modal builds the Dockerfile itself), scale to zero between previews, and a
+10-minute warm window after the last job.
+
+```bash
+pip install modal
+modal token new
+modal secret create video-grid-preview-worker \
+  WORKER_TOKEN=… BLOB_READ_WRITE_TOKEN=…
+modal deploy modal_app.py      # prints https://<workspace>--video-grid-preview-worker-serve.modal.run
+modal serve modal_app.py      # temporary URL with live reload, for testing
+```
+
+Then set `HF_WORKER_URL` to the printed URL, `WORKER_TOKEN` to the same value, and
+`PREVIEW_WORKER=hf` on the API side. `GET /health` is public; `POST /generate` needs
+the bearer token.
+
 ## Local run
 
 ```bash

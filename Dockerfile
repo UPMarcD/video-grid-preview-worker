@@ -8,7 +8,7 @@ ENV NODE_VERSION=22.11.0 \
     HOME=/home/app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates xz-utils \
+    && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates xz-utils unzip \
     && rm -rf /var/lib/apt/lists/*
 
 # Node 22 for the worker itself.
