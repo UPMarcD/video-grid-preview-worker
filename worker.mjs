@@ -17,7 +17,18 @@ const PREVIEW_PREFIX = 'previews/generated/';
 const MANIFEST_KEY = 'preview-manifest.json';
 const MANIFEST_VERSION = 1;
 const INVIDIOUS_LIST_URL = 'https://api.invidious.io/instances.json?sort_by=health';
-const INVIDIOUS_INSTANCES = ['https://yt.chocolatemoo53.com'];
+const INVIDIOUS_INSTANCES = [
+  'https://yt.chocolatemoo53.com',
+  'https://yewtu.be',
+  'https://invidious.snopyta.org',
+  'https://invidious.kavin.rocks',
+  'https://inv.riverside.rocks',
+  'https://invidious.nerdvpn.de',
+  'https://invidious.projectsegfau.lt',
+  'https://invidious.privacy.com.de',
+  'https://yewtu.be',
+  'https://invidious.ocx.cc',
+];
 
 const ALLOWED_HOSTS = new Set([
   'youtube.com', 'youtu.be', 'tiktok.com', 'instagram.com', 'x.com', 'twitter.com',
@@ -244,16 +255,23 @@ async function invidiousBases() {
 
 async function fetchYouTubeMetadata(videoId, local = false) {
   const errors = [];
-  for (const base of await invidiousBases()) {
+  const bases = await invidiousBases();
+  log('fetchYouTubeMetadata', { videoId, baseCount: bases.length, local });
+  for (const base of bases) {
     try {
       const query = local ? '?local=true' : '';
-      const data = await fetchJson(`${base}/api/v1/videos/${encodeURIComponent(videoId)}${query}`);
-      if (data && !/error/i.test(String(data.type ?? '')) && stringValue(data.title)) return { data, base };
+      const url = `${base}/api/v1/videos/${encodeURIComponent(videoId)}${query}`;
+      const data = await fetchJson(url, 15_000);
+      if (data && !/error/i.test(String(data.type ?? '')) && stringValue(data.title)) {
+        log('fetchYouTubeMetadata success', { videoId, base });
+        return { data, base };
+      }
     } catch (error) {
-      errors.push(error instanceof Error ? error.message : String(error));
+      const msg = error instanceof Error ? error.message : String(error);
+      errors.push(`${new URL(base).hostname}: ${msg}`);
     }
   }
-  throw new Error(`YouTube metadata service unavailable (${errors.at(-1) || 'no healthy instance'})`);
+  throw new Error(`YouTube metadata service unavailable. Tried ${bases.length} instances: ${errors.slice(-3).join('; ')}`);
 }
 
 function youtubeThumbnailUrls(videoId, data) {
