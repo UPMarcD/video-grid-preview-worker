@@ -168,9 +168,15 @@ function normalizeVideoUrl(rawUrl) {
     if (youtubeId) return `https://youtube.com/watch?v=${youtubeId}`;
     const vimeoId = candidate.match(/vimeo\.com\/(?:video\/)?(\d+)/i)?.[1];
     if (vimeoId) return `https://vimeo.com/${vimeoId}`;
+    // Convert TikTok player/v1 embed URLs to share/video format (yt-dlp supported)
+    const tiktokPlayerMatch = candidate.match(/tiktok\.com\/player\/v1\/(\d+)/i);
+    if (tiktokPlayerMatch) {
+      const videoId = tiktokPlayerMatch[1];
+      return `https://www.tiktok.com/share/video/${videoId}`;
+    }
     for (const key of Array.from(url.searchParams.keys())) {
       const lower = key.toLowerCase();
-      if (lower.startsWith('utm_') || ['fbclid', 'gclid', 'mc_cid', 'mc_eid', 'si', 'ref', 'source'].includes(lower)) {
+      if (lower.startsWith('utm_') || ['fbclid', 'gclid', 'mc_cid', 'mc_eid', 'si', 'ref', 'source', 'a'].includes(lower)) {
         url.searchParams.delete(key);
       }
     }
