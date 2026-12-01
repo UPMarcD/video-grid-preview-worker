@@ -1,8 +1,9 @@
-import { list, put } from '@vercel/blob';
+import { putObject, readJson } from './lib/storage.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const CLIP_SECONDS = 8;
 const MAX_WIDTH = 640;
@@ -37,14 +38,11 @@ const ALLOWED_HOSTS = new Set([
   'linkedin.com', 'drive.google.com', 'docs.google.com', 'drive.usercontent.google.com',
 ]);
 
-async function main() {
-  const eventPath = process.env.GITHUB_EVENT_PATH;
-  if (!eventPath) throw new Error('Missing GITHUB_EVENT_PATH');
-  const event = JSON.parse(await readFile(eventPath, 'utf8'));
-  const payload = event.client_payload ?? {};
-  const id = typeof payload.jobId === 'string' ? payload.jobId : '';
-  const rawUrl = typeof payload.url === 'string' ? payload.url : '';
-
+/**
+ * Run one preview job to completion: queued → running → done|failed in storage.
+ * Shared by the GitHub Actions entry (event payload) and the Space entry (HTTP).
+ */
+export async function runJob(id, rawUrl, options = {}) {
   if (!/^[A-Za-z0-9_-]{8,64}$/.test(id)) throw new Error('Invalid job id');
   validateUrl(rawUrl);
 
@@ -55,7 +53,7 @@ async function main() {
     status: 'running',
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
-    githubRunUrl: githubRunUrl(),
+    githubRunUrl: options.githubRunUrl ?? githubRunUrl(),
   };
   await writeJob(job);
   log(id, 'running', { host: safeHost(job.url), githubRunUrl: job.githubRunUrl });
@@ -135,7 +133,7 @@ function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function validateUrl(rawUrl) {
+export function validateUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || rawUrl.length > MAX_URL_LENGTH) throw new Error('Invalid URL');
   let url;
   try {
@@ -656,29 +654,16 @@ async function generate(rawUrl, id, tempDir) {
 
 async function uploadFile(filePath, blobPath, contentType) {
   const file = await readFile(filePath);
-  const { url } = await put(blobPath, file, {
-    access: 'public',
-    addRandomSuffix: false,
-    contentType,
-  });
-  return url;
+  return await putObject(blobPath, file, contentType);
 }
 
 async function writeJob(job) {
-  await put(`${JOB_PREFIX}${job.id}.json`, JSON.stringify(job), {
-    access: 'public',
-    addRandomSuffix: false,
-    contentType: 'application/json',
-  });
+  await putObject(`${JOB_PREFIX}${job.id}.json`, JSON.stringify(job), 'application/json');
 }
 
 async function readManifest() {
   try {
-    const { blobs } = await list({ prefix: MANIFEST_KEY, limit: 10 });
-    const match = blobs.find(blob => blob.pathname === MANIFEST_KEY);
-    if (!match) return { version: MANIFEST_VERSION, entries: {} };
-    const response = await fetch(match.url, { cache: 'no-store' });
-    const data = await response.json();
+    const data = await readJson(MANIFEST_KEY);
     if (data?.version === MANIFEST_VERSION && data.entries && typeof data.entries === 'object') return data;
   } catch {
     // Start from an empty manifest.
@@ -691,11 +676,7 @@ async function addManifestEntry(result) {
     const manifest = await readManifest();
     manifest.entries[result.sourceUrl] = result;
     try {
-      await put(MANIFEST_KEY, JSON.stringify(manifest, null, 2), {
-        access: 'public',
-        addRandomSuffix: false,
-        contentType: 'application/json',
-      });
+      await putObject(MANIFEST_KEY, JSON.stringify(manifest, null, 2), 'application/json');
       return;
     } catch (error) {
       if (attempt === 2) throw error;
@@ -733,4 +714,17 @@ function describeError(error) {
   return message.length > 180 ? `${message.slice(0, 179)}…` : message;
 }
 
-await main();
+/** GitHub Actions entry: one job per repository_dispatch event. */
+async function main() {
+  const eventPath = process.env.GITHUB_EVENT_PATH;
+  if (!eventPath) throw new Error('Missing GITHUB_EVENT_PATH');
+  const event = JSON.parse(await readFile(eventPath, 'utf8'));
+  const payload = event.client_payload ?? {};
+  const id = typeof payload.jobId === 'string' ? payload.jobId : '';
+  const rawUrl = typeof payload.url === 'string' ? payload.url : '';
+  await runJob(id, rawUrl);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main();
+}

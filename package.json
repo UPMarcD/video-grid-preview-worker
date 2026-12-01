@@ -3,7 +3,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "generate": "node worker.mjs"
+    "generate": "node worker.mjs",
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=22"
   },
   "dependencies": {
     "@vercel/blob": "^0.25.0"
