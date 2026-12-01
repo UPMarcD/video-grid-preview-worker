@@ -282,13 +282,16 @@ function pickYouTubeFormat(data, base) {
     if (clen && clen > MAX_FILE_BYTES) return null;
     const labelHeight = Number(stringValue(format.qualityLabel)?.match(/(\d+)p/)?.[1]) || undefined;
     const height = positiveNumber(format.height) ?? labelHeight;
+    const type = stringValue(format.type) ?? '';
     return {
       url,
       isGoogle,
+      isInstance,
+      isAvc: /avc1|avc3/i.test(type),
       clen,
       width: positiveNumber(format.width),
       height,
-      type: stringValue(format.type) ?? '',
+      type,
     };
   }).filter(Boolean);
 
@@ -300,6 +303,7 @@ function pickYouTubeFormat(data, base) {
     const bPreferred = b.height > 0 && b.height <= 360 ? 1 : 0;
     if (aPreferred !== bPreferred) return bPreferred - aPreferred;
     if (aPreferred && a.height !== b.height) return b.height - a.height;
+    if (a.isAvc !== b.isAvc) return Number(b.isAvc) - Number(a.isAvc);
     return (a.clen ?? Infinity) - (b.clen ?? Infinity);
   })[0];
 }
@@ -314,18 +318,20 @@ async function downloadYouTube(videoId, tempDir) {
     source = await downloadDirect(format.url, tempDir);
     sourceLabel = format.isGoogle ? 'youtube-direct' : 'youtube-invidious';
   } catch (error) {
-    if (!format.isGoogle) throw error;
-    const local = await fetchYouTubeMetadata(videoId, true);
-    const localFormat = pickYouTubeFormat(local.data, local.base);
-    if (!localFormat.isInstance) throw error;
-    const relayOrigin = new URL(localFormat.url).origin;
-    source = await downloadDirect(localFormat.url, tempDir, {
-      'User-Agent': 'Mozilla/5.0',
-      Referer: `${relayOrigin}/`,
-    });
-    data = local.data;
-    format = localFormat;
-    sourceLabel = 'youtube-invidious';
+    try {
+      const local = await fetchYouTubeMetadata(videoId, true);
+      const localFormat = pickYouTubeFormat(local.data, local.base);
+      const relayOrigin = new URL(localFormat.url).origin;
+      source = await downloadDirect(localFormat.url, tempDir, {
+        'User-Agent': 'Mozilla/5.0',
+        Referer: `${relayOrigin}/`,
+      });
+      data = local.data;
+      format = localFormat;
+      sourceLabel = 'youtube-invidious';
+    } catch {
+      throw error;
+    }
   }
 
   return {
