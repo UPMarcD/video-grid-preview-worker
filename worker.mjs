@@ -1,6 +1,6 @@
 import { list, put } from '@vercel/blob';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -8,6 +8,8 @@ const CLIP_SECONDS = 8;
 const MAX_WIDTH = 640;
 const MAX_URL_LENGTH = 2000;
 const MAX_FILE_BYTES = 150 * 1024 * 1024;
+const MAX_CLIP_BYTES = 10 * 1024 * 1024;
+const MAX_POSTER_BYTES = 1 * 1024 * 1024;
 const COMMAND_TIMEOUT = 150_000;
 const METADATA_TIMEOUT = 45_000;
 const JOB_PREFIX = 'preview-jobs/';
@@ -33,14 +35,17 @@ async function main() {
   if (!/^[A-Za-z0-9_-]{8,64}$/.test(id)) throw new Error('Invalid job id');
   validateUrl(rawUrl);
 
+  const startedAt = Date.now();
   const job = {
     id,
     url: normalizeVideoUrl(rawUrl),
     status: 'running',
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
+    githubRunUrl: githubRunUrl(),
   };
   await writeJob(job);
+  log(id, 'running', { host: safeHost(job.url), githubRunUrl: job.githubRunUrl });
 
   let tempDir;
   try {
@@ -62,22 +67,58 @@ async function main() {
       updatedAt: new Date().toISOString(),
     };
     await writeJob(done);
-    console.log(`job ${id} done: ${result.previewUrl}`);
+    log(id, 'done', {
+      host: safeHost(job.url),
+      durationMs: Date.now() - startedAt,
+      previewKey: `${PREVIEW_PREFIX}${id}.mp4`,
+      posterKey: `${PREVIEW_PREFIX}${id}.jpg`,
+      manifestKey: MANIFEST_KEY,
+      sourceDuration: result.duration ?? null,
+    });
   } catch (error) {
+    const code = errorCode(error);
     const failed = {
       ...job,
       status: 'failed',
       error: describeError(error),
-      errorCode: errorCode(error),
+      errorCode: code,
       finishedAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
     await writeJob(failed);
-    console.error(`job ${id} failed: ${failed.error}`);
+    log(id, 'failed', {
+      host: safeHost(job.url),
+      errorCode: code,
+      durationMs: Date.now() - startedAt,
+      error: failed.error,
+    });
     throw error;
   } finally {
     if (tempDir) await rm(tempDir, { recursive: true, force: true });
   }
+}
+
+function log(jobId, event, fields = {}) {
+  console.log(JSON.stringify({ ts: new Date().toISOString(), jobId, event, ...fields }));
+}
+
+function githubRunUrl() {
+  const server = process.env.GITHUB_SERVER_URL || 'https://github.com';
+  const repository = process.env.GITHUB_REPOSITORY;
+  const runId = process.env.GITHUB_RUN_ID;
+  return repository && runId ? `${server}/${repository}/actions/runs/${runId}` : undefined;
+}
+
+function safeHost(rawUrl) {
+  try {
+    return new URL(rawUrl).hostname;
+  } catch {
+    return null;
+  }
+}
+
+function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 function validateUrl(rawUrl) {
@@ -200,6 +241,8 @@ async function fetchMetadata(url) {
     '--skip-download',
     '--no-warnings',
     '--socket-timeout', '20',
+    '--sleep-requests', '1',
+    '--js-runtimes', 'deno',
     url,
   ], METADATA_TIMEOUT);
   const data = parseJsonOutput(result.stdout);
@@ -263,6 +306,8 @@ async function downloadWithYtDlp(url, tempDir) {
     '--no-playlist',
     '--no-warnings',
     '--socket-timeout', '20',
+    '--sleep-requests', '1',
+    '--js-runtimes', 'deno',
     '--retries', '2',
     '--max-filesize', '150M',
     '-f', 'bestvideo[height<=720]+bestaudio/best[height<=720]/best',
@@ -301,6 +346,31 @@ async function createClip(source, clipPath, posterPath) {
     '-y', '-ss', '0.5', '-i', clipPath,
     '-frames:v', '1', '-q:v', '3', posterPath,
   ]);
+  const [clipStats, posterStats] = await Promise.all([stat(clipPath), stat(posterPath)]);
+  if (clipStats.size > MAX_CLIP_BYTES) throw new Error('Generated clip is too large');
+  if (posterStats.size > MAX_POSTER_BYTES) throw new Error('Generated poster is too large');
+}
+
+async function probeMedia(source) {
+  try {
+    const { stdout } = await runCommand('ffprobe', [
+      '-v', 'error',
+      '-show-streams',
+      '-show-format',
+      '-of', 'json',
+      source,
+    ], COMMAND_TIMEOUT);
+    const data = JSON.parse(stdout);
+    const video = Array.isArray(data.streams) ? data.streams.find(stream => stream.codec_type === 'video') : undefined;
+    const width = positiveNumber(video?.width);
+    const height = positiveNumber(video?.height);
+    return {
+      duration: positiveNumber(data.format?.duration) ?? positiveNumber(video?.duration),
+      aspectRatio: width && height ? width / height : undefined,
+    };
+  } catch {
+    return {};
+  }
 }
 
 async function createPosterFromThumbnails(urls, tempDir, posterPath) {
@@ -343,6 +413,9 @@ async function generate(rawUrl, id, tempDir) {
   const source = isDirectMedia(new URL(rawUrl))
     ? await downloadDirect(rawUrl, tempDir)
     : await downloadWithYtDlp(rawUrl, tempDir);
+  const probed = await probeMedia(source);
+  metadata.duration = metadata.duration ?? probed.duration;
+  metadata.aspectRatio = metadata.aspectRatio ?? probed.aspectRatio;
   const clipPath = path.join(tempDir, 'clip.mp4');
   const posterPath = path.join(tempDir, 'poster.jpg');
   await createClip(source, clipPath, posterPath);
@@ -405,13 +478,21 @@ async function readManifest() {
 }
 
 async function addManifestEntry(result) {
-  const manifest = await readManifest();
-  manifest.entries[result.sourceUrl] = result;
-  await put(MANIFEST_KEY, JSON.stringify(manifest, null, 2), {
-    access: 'public',
-    addRandomSuffix: false,
-    contentType: 'application/json',
-  });
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const manifest = await readManifest();
+    manifest.entries[result.sourceUrl] = result;
+    try {
+      await put(MANIFEST_KEY, JSON.stringify(manifest, null, 2), {
+        access: 'public',
+        addRandomSuffix: false,
+        contentType: 'application/json',
+      });
+      return;
+    } catch (error) {
+      if (attempt === 2) throw error;
+      await delay(300 * (attempt + 1));
+    }
+  }
 }
 
 function isTransient(error) {
